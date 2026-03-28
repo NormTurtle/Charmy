@@ -88,6 +88,7 @@ jobs:
           msbuild $env:WAP_PROJECT_DIR\$env:WAP_PROJECT_NAME `
             /p:Configuration=Release `
             /p:Platform=${{ matrix.platform }} `
+            /p:PlatformToolset=v143 `
             /p:UapAppxPackageBuildMode=SideloadOnly `
             /p:AppxBundle=Never `
             /p:AppxPackageSigningEnabled=true `
