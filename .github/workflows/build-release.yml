@@ -1,0 +1,209 @@
+name: Build and Release MSIX Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create a GitHub Release"
+        required: false
+        default: "true"
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  WAP_PROJECT_DIR: src/HotCorner.Package
+  WAP_PROJECT_NAME: HotCorner.Package.wapproj
+  SOLUTION_PATH: HotCorner.slnx
+  CERT_SUBJECT: CN=Charmy-CI
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x64, ARM64]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup NuGet
+        uses: NuGet/setup-nuget@v2
+
+      - name: Restore NuGet packages
+        run: nuget restore $env:SOLUTION_PATH -PackagesDirectory packages
+
+      - name: Setup vcpkg
+        run: |
+          # vcpkg is pre-installed on GitHub-hosted runners
+          echo "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg" integrate install
+
+      - name: Create self-signed certificate
+        id: cert
+        run: |
+          # Create a self-signed certificate for MSIX signing
+          $cert = New-SelfSignedCertificate `
+            -Type Custom `
+            -Subject "$env:CERT_SUBJECT" `
+            -KeyUsage DigitalSignature `
+            -FriendlyName "Charmy CI Build Certificate" `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+
+          $thumbprint = $cert.Thumbprint
+          echo "THUMBPRINT=$thumbprint" >> $env:GITHUB_OUTPUT
+
+          # Export the certificate (.cer) for users to install
+          $cerPath = "${{ github.workspace }}\Charmy-SigningCert.cer"
+          Export-Certificate -Cert "Cert:\CurrentUser\My\$thumbprint" -FilePath $cerPath
+          echo "CER_PATH=$cerPath" >> $env:GITHUB_OUTPUT
+
+          # Export as .pfx (no password for CI)
+          $pfxPath = "${{ github.workspace }}\Charmy-CI.pfx"
+          $pwd = ConvertTo-SecureString -String "CIBuildCert" -Force -AsPlainText
+          Export-PfxCertificate -Cert "Cert:\CurrentUser\My\$thumbprint" -FilePath $pfxPath -Password $pwd
+          echo "PFX_PATH=$pfxPath" >> $env:GITHUB_OUTPUT
+
+      - name: Update Package.appxmanifest publisher
+        run: |
+          # Update the publisher in the manifest to match our CI certificate
+          $manifestPath = "${{ github.workspace }}\$env:WAP_PROJECT_DIR\Package.appxmanifest"
+          [xml]$manifest = Get-Content $manifestPath
+          $manifest.Package.Identity.Publisher = "$env:CERT_SUBJECT"
+          $manifest.Save($manifestPath)
+
+      - name: Build MSIX package
+        run: |
+          msbuild $env:WAP_PROJECT_DIR\$env:WAP_PROJECT_NAME `
+            /p:Configuration=Release `
+            /p:Platform=${{ matrix.platform }} `
+            /p:UapAppxPackageBuildMode=SideloadOnly `
+            /p:AppxBundle=Never `
+            /p:AppxPackageSigningEnabled=true `
+            /p:PackageCertificateKeyFile="${{ steps.cert.outputs.PFX_PATH }}" `
+            /p:PackageCertificatePassword=CIBuildCert `
+            /p:AppxPackageDir="${{ github.workspace }}\AppPackages\" `
+            /p:GenerateAppInstallerFile=false `
+            /restore
+
+      - name: Collect MSIX artifacts
+        id: collect
+        run: |
+          $packagesDir = "${{ github.workspace }}\AppPackages"
+          Write-Host "Searching for MSIX files in: $packagesDir"
+          
+          # Find the .msix file
+          $msixFiles = Get-ChildItem -Path $packagesDir -Recurse -Filter "*.msix"
+          
+          if ($msixFiles.Count -eq 0) {
+            # Also check for .appx (older format)
+            $msixFiles = Get-ChildItem -Path $packagesDir -Recurse -Filter "*.appx"
+          }
+          
+          if ($msixFiles.Count -eq 0) {
+            Write-Host "Contents of AppPackages:"
+            Get-ChildItem -Path $packagesDir -Recurse | ForEach-Object { Write-Host $_.FullName }
+            throw "No MSIX or APPX files found!"
+          }
+          
+          $msixFile = $msixFiles[0]
+          Write-Host "Found MSIX: $($msixFile.FullName)"
+          
+          # Create output directory
+          $outDir = "${{ github.workspace }}\output"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          
+          # Copy and rename to a friendly name
+          $friendlyName = "Charmy-${{ matrix.platform }}.msix"
+          Copy-Item $msixFile.FullName "$outDir\$friendlyName"
+          echo "MSIX_PATH=$outDir\$friendlyName" >> $env:GITHUB_OUTPUT
+          echo "MSIX_NAME=$friendlyName" >> $env:GITHUB_OUTPUT
+          
+          # Also copy the certificate
+          Copy-Item "${{ steps.cert.outputs.CER_PATH }}" "$outDir\Charmy-SigningCert.cer"
+
+      - name: Upload MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Charmy-${{ matrix.platform }}
+          path: |
+            ${{ github.workspace }}/output/Charmy-${{ matrix.platform }}.msix
+            ${{ github.workspace }}/output/Charmy-SigningCert.cer
+
+      - name: Cleanup certificate
+        if: always()
+        run: |
+          $thumbprint = "${{ steps.cert.outputs.THUMBPRINT }}"
+          if ($thumbprint) {
+            Remove-Item -Path "Cert:\CurrentUser\My\$thumbprint" -ErrorAction SilentlyContinue
+          }
+          Remove-Item -Path "${{ steps.cert.outputs.PFX_PATH }}" -ErrorAction SilentlyContinue
+
+  release:
+    name: Create Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.create_release == 'true')
+
+    steps:
+      - name: Download x64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Charmy-x64
+          path: artifacts/x64
+
+      - name: Download ARM64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Charmy-ARM64
+          path: artifacts/ARM64
+
+      - name: Determine version
+        id: version
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION="${{ github.ref_name }}"
+          else
+            VERSION="dev-$(date +%Y%m%d-%H%M%S)"
+          fi
+          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.VERSION }}
+          name: Charmy ${{ steps.version.outputs.VERSION }}
+          draft: false
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+          generate_release_notes: true
+          body: |
+            ## Installation (Sideload)
+
+            1. Download the `.msix` file for your architecture below
+            2. Download `Charmy-SigningCert.cer`
+            3. Install the certificate:
+               - Double-click `Charmy-SigningCert.cer`
+               - Click **Install Certificate**
+               - Select **Local Machine** → **Next**
+               - Choose **Place all certificates in the following store** → **Browse** → **Trusted People** → **OK** → **Next** → **Finish**
+            4. Double-click the `.msix` file to install Charmy
+
+            > **Note**: You only need to install the certificate once. Subsequent updates can be installed by just double-clicking the `.msix` file.
+
+            ### Alternative: Developer Mode
+            If you have **Developer Mode** enabled in Windows Settings, you can install the `.msix` directly without installing the certificate.
+          files: |
+            artifacts/x64/Charmy-x64.msix
+            artifacts/ARM64/Charmy-ARM64.msix
+            artifacts/x64/Charmy-SigningCert.cer
