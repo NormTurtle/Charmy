@@ -40,6 +40,14 @@ jobs:
       - name: Setup NuGet
         uses: NuGet/setup-nuget@v2
 
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.vcxproj', '**/*.wapproj', '**/packages.config') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
       - name: Restore NuGet packages
         run: nuget restore $env:SOLUTION_PATH -PackagesDirectory packages
 
@@ -147,10 +155,11 @@ jobs:
           AppName=Charmy
           AppVersion=1.0
           WizardStyle=modern
-          DefaultDirName={autopf}\Charmy
+          DefaultDirName={userappdata}\CharmyTemp
+          DisableDirPage=yes
           DisableProgramGroupPage=yes
           Uninstallable=no
-          PrivilegesRequired=admin
+          PrivilegesRequired=lowest
           OutputBaseFilename=$setupName
           OutputDir=$outDir
           
@@ -159,8 +168,8 @@ jobs:
           Source: "$outDir\$certName"; DestDir: "{tmp}"; Flags: ignoreversion
           
           [Run]
-          Filename: "certutil.exe"; Parameters: "-addstore `"TrustedPeople`" `"{tmp}\$certName`""; Flags: runhidden
-          Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -Command `"Add-AppxPackage -Path '{tmp}\$msixName'`""; Flags: runhidden runasoriginaluser
+          Filename: "certutil.exe"; Parameters: -user -addstore TrustedPeople `"{tmp}\$certName`"; Flags: runhidden
+          Filename: "powershell.exe"; Parameters: -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Add-AppxPackage -Path '{tmp}\$msixName'"; Flags: runhidden
           "@
           
           Set-Content -Path "installer.iss" -Value $issContent
@@ -173,9 +182,7 @@ jobs:
         with:
           name: Charmy-${{ matrix.platform }}
           path: |
-            ${{ github.workspace }}/output/Charmy-${{ matrix.platform }}.msix
             ${{ github.workspace }}/output/Charmy-Setup-${{ matrix.platform }}.exe
-            ${{ github.workspace }}/output/Charmy-SigningCert.cer
 
       - name: Cleanup certificate
         if: always()
@@ -224,34 +231,12 @@ jobs:
           prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
           generate_release_notes: true
           body: |
-            ## Installation (Recommended)
+            ## Charmy Setup
 
-            1. Download `Charmy-Setup-x64.exe` (or ARM64 depending on your system)
-            2. Run the executable and accept the Admin prompt.
-            3. The installer will automatically configure the required certificates and install the app!
-
-            ---
-
-            ### Manual Installation (Sideloading)
-
-            If you prefer to install manually using the `.msix` files directly:
+            Simply download and run `Charmy-Setup.exe` that matches your system architecture.
+            The installer is fully automated and does **not** require administrator privileges!
             
-            1. Download the `.msix` file for your architecture below
-            2. Download `Charmy-SigningCert.cer`
-            3. Install the certificate:
-               - Double-click `Charmy-SigningCert.cer`
-               - Click **Install Certificate**
-               - Select **Local Machine** → **Next**
-               - Choose **Place all certificates in the following store** → **Browse** → **Trusted People** → **OK** → **Next** → **Finish**
-            4. Double-click the `.msix` file to install Charmy
-
-            > **Note**: You only need to install the certificate once. Subsequent updates can be installed by just double-clicking the `.msix` file.
-
-            ### Alternative: Developer Mode
-            If you have **Developer Mode** enabled in Windows Settings, you can install the `.msix` directly without installing the certificate.
+            It will quietly configure the required Appx certificates and install Charmy cleanly onto your system.
           files: |
             artifacts/x64/Charmy-Setup-x64.exe
             artifacts/ARM64/Charmy-Setup-ARM64.exe
-            artifacts/x64/Charmy-x64.msix
-            artifacts/ARM64/Charmy-ARM64.msix
-            artifacts/x64/Charmy-SigningCert.cer
