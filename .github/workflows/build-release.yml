@@ -134,12 +134,47 @@ jobs:
           # Also copy the certificate
           Copy-Item "${{ steps.cert.outputs.CER_PATH }}" "$outDir\Charmy-SigningCert.cer"
 
-      - name: Upload MSIX artifact
+      - name: Create setup.exe with Inno Setup
+        run: |
+          $outDir = "${{ github.workspace }}\output"
+          $msixName = "Charmy-${{ matrix.platform }}.msix"
+          $certName = "Charmy-SigningCert.cer"
+          $setupName = "Charmy-Setup-${{ matrix.platform }}"
+          
+          # Create ISS file
+          $issContent = @"
+          [Setup]
+          AppName=Charmy
+          AppVersion=1.0
+          WizardStyle=modern
+          DefaultDirName={autopf}\Charmy
+          DisableProgramGroupPage=yes
+          Uninstallable=no
+          PrivilegesRequired=admin
+          OutputBaseFilename=$setupName
+          OutputDir=$outDir
+          
+          [Files]
+          Source: "$outDir\$msixName"; DestDir: "{tmp}"; Flags: ignoreversion
+          Source: "$outDir\$certName"; DestDir: "{tmp}"; Flags: ignoreversion
+          
+          [Run]
+          Filename: "certutil.exe"; Parameters: "-addstore `"TrustedPeople`" `"{tmp}\$certName`""; Flags: runhidden
+          Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -Command `"Add-AppxPackage -Path '{tmp}\$msixName'`""; Flags: runhidden runasoriginaluser
+          "@
+          
+          Set-Content -Path "installer.iss" -Value $issContent
+          
+          # Compile
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer.iss"
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Charmy-${{ matrix.platform }}
           path: |
             ${{ github.workspace }}/output/Charmy-${{ matrix.platform }}.msix
+            ${{ github.workspace }}/output/Charmy-Setup-${{ matrix.platform }}.exe
             ${{ github.workspace }}/output/Charmy-SigningCert.cer
 
       - name: Cleanup certificate
@@ -189,8 +224,18 @@ jobs:
           prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
           generate_release_notes: true
           body: |
-            ## Installation (Sideload)
+            ## Installation (Recommended)
 
+            1. Download `Charmy-Setup-x64.exe` (or ARM64 depending on your system)
+            2. Run the executable and accept the Admin prompt.
+            3. The installer will automatically configure the required certificates and install the app!
+
+            ---
+
+            ### Manual Installation (Sideloading)
+
+            If you prefer to install manually using the `.msix` files directly:
+            
             1. Download the `.msix` file for your architecture below
             2. Download `Charmy-SigningCert.cer`
             3. Install the certificate:
@@ -205,6 +250,8 @@ jobs:
             ### Alternative: Developer Mode
             If you have **Developer Mode** enabled in Windows Settings, you can install the `.msix` directly without installing the certificate.
           files: |
+            artifacts/x64/Charmy-Setup-x64.exe
+            artifacts/ARM64/Charmy-Setup-ARM64.exe
             artifacts/x64/Charmy-x64.msix
             artifacts/ARM64/Charmy-ARM64.msix
             artifacts/x64/Charmy-SigningCert.cer
